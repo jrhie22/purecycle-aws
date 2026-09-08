@@ -1,5 +1,4 @@
 import os
-import uuid
 import streamlit as st
 import boto3
 import requests
@@ -7,6 +6,7 @@ import json
 import base64
 from io import BytesIO
 from PIL import Image
+from boto3.dynamodb.conditions import Attr
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -19,15 +19,20 @@ API_GATEWAY_URL = os.environ["API_GATEWAY_URL"]  # e.g. https://xxxx.execute-api
 dynamodb = boto3.resource("dynamodb", region_name=REGION)
 table = dynamodb.Table(DYNAMODB_TABLE_NAME)
 
-# One id per browser session so DynamoDB can track per-user cumulative totals
-if "user_id" not in st.session_state:
-    st.session_state.user_id = str(uuid.uuid4())
-
 st.set_page_config(page_title="Pure-Cycle AI", page_icon="🌊", layout="wide")
 
 # --- UI ---
 st.title("🌊 Pure-Cycle: Ghost Fiber Analyzer")
 st.markdown("### For SITA Sustainability Hackathon")
+
+# Identity input: using name/email (instead of a random per-session id) means
+# the same person is recognized across restarts/devices, so cumulative
+# reduction actually accumulates for them in DynamoDB rather than resetting
+# every time the app is relaunched.
+user_id = st.text_input("Type your name or email")
+if not user_id:
+    st.info("(Enables to track microplastics saved)")
+    st.stop()
 
 with st.expander("Problem statement & Why this matters", expanded=True):
     st.markdown(
@@ -49,11 +54,33 @@ with st.expander("Problem statement & Why this matters", expanded=True):
 with st.sidebar:
     st.header("Community Stats")
     try:
-        # Simple scan counter
-        res = table.scan(Select='COUNT')
-        st.metric("Total Items Scanned", res['Count'])
-    except:
-        st.metric("Total Items Scanned", "0")
+        # SUMMARY items are the one-per-user aggregate rows Lambda maintains
+        # (scan_id="SUMMARY"), so filtering to just those gives per-user
+        # totals without counting every individual scan record too.
+        summary_items = table.scan(FilterExpression=Attr("scan_id").eq("SUMMARY"))["Items"]
+
+        total_users = len(summary_items)
+        total_scans = sum(int(item.get("scan_count", 0)) for item in summary_items)
+        total_reduction_mg = sum(float(item.get("cumulative_reduction_mg", 0)) for item in summary_items)
+
+        st.metric("Total Users", total_users)
+        st.metric("Total Scans", total_scans)
+        st.metric("Community Microplastics Reduced", f"{total_reduction_mg:,.1f} mg")
+
+        top_users = sorted(
+            summary_items,
+            key=lambda item: float(item.get("cumulative_reduction_mg", 0)),
+            reverse=True,
+        )[:5]
+        if top_users:
+            st.subheader("🏆 Top Reducers")
+            for rank, item in enumerate(top_users, start=1):
+                st.write(
+                    f"{rank}. {item['user_id']} — "
+                    f"{float(item.get('cumulative_reduction_mg', 0)):,.1f} mg"
+                )
+    except Exception:
+        st.metric("Total Users", "—")
 
 # Main Interface
 uploaded_file = st.file_uploader("Snap a photo of your clothing's care label", type=['jpg', 'jpeg', 'png'])
@@ -78,9 +105,6 @@ if uploaded_file:
     img.save(buffered, format="WEBP", quality=80, method=6)
     img_b64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
 
-    st.write(f"DEBUG: img_b64 length = {len(img_b64)}, starts with: {img_b64[:30]}")
-    st.write(f"DEBUG: payload size = {len(img_b64.encode('utf-8'))} bytes")
-
     if st.button("Analyze Ocean Impact"):
         with st.spinner("Calling Pure-Cycle API..."):
             try:
@@ -89,14 +113,12 @@ if uploaded_file:
                 response = requests.post(
                     API_GATEWAY_URL,
                     json={
-                        "user_id": st.session_state.user_id,
+                        "user_id": user_id,
                         "image_base64": img_b64,
                         "media_type": "image/webp",
                     },
                     timeout=60,
                 )
-                st.write(f"DEBUG: status_code = {response.status_code}")
-                st.write(f"DEBUG: response.text = {response.text}")
                 response.raise_for_status()
                 result = response.json()
 
